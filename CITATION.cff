@@ -10,8 +10,23 @@ identifiers:
   - type: doi
     value: 10.5281/zenodo.19589764
     description: Stateless optimization through range-normalized gradient updates.
+version: '2.0.0'
 repository-code: 'https://github.com/MatthewK78/Rose'
-abstract: 'The Rose optimizer rescales gradients using a per-slice `|max| - min` range computed by reducing all dimensions beyond the leading axis. Unlike Adam and other stateful optimizers, Rose maintains no per-parameter state between steps: no momentum buffers, variance estimates, or even step counters.'
+repository-artifact: 'https://pypi.org/project/rose-opt/'
+message: "If you use Rose, please cite it using the metadata in this file."
+abstract: >-
+  Rose (Range-Of-Slice Equilibration) is a PyTorch optimizer that normalizes
+  the current gradient without keeping per-parameter momentum or variance
+  estimates. It treats a vector as one slice and forms one slice per
+  first-axis index for matrices and higher-rank tensors. For each
+  multi-element slice, Rose measures the width of the smallest interval
+  containing both its gradient values and zero. It can center matrix and
+  higher-rank slices before measuring this range and raise small divisors
+  toward the mean across slices. Each normalized component lands in [-1, 1]
+  in exact arithmetic. Single-element slices use the gradient sign instead.
+  Rose also provides shape-dependent step sizes, decoupled exponential
+  weight decay, and optional stochastic rounding with one random draw per
+  updated bfloat16 tensor.
 keywords:
   - optimizer
   - pytorch

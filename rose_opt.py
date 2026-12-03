@@ -1,3 +1,6 @@
+from __future__ import annotations
+import torch
+
 # Copyright 2026 Matthew Everet Kieren. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,308 +15,406 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
-import torch
-
 class Rose(torch.optim.Optimizer):
-    """Rose: Range-Of-Slice Equilibration optimizer.
+    """Range-Of-Slice Equilibration optimizer, v2.0.0
+
     In loving memory of my mother, Rose Kieren.
+
+    Rose scales the current gradient without storing per-parameter gradient
+    history. A vector is one slice; for rank two or higher, each grad[i, ...]
+    is one slice. A multi-element slice is normalized using the range of its
+    working gradient together with zero: max(0, slice_max) - min(0, slice_min).
+    Stabilization may increase this divisor. A scalar or single-element slice
+    uses sign(g) instead, at the same effective step size.
+
+    Args:
+        params: Iterable of parameters or optimizer parameter-group dicts.
+            Parameters must be dense, strided, real floating-point tensors.
+        lr: Base learning rate. For rank >= 2, if the number of leading slices
+            m exceeds the last-dimension width w, the gradient step uses
+            lr * sqrt(m / w). Decay still uses the base learning rate.
+        weight_decay: Decoupled decay strength, applied before the gradient
+            update. Zero or None disables decay.
+        wd_schedule: If None (default) or False, leave the decay coefficient
+            unchanged. If True, use the group's max_lr if present, otherwise
+            initial_lr, as the reference. A positive float supplies the
+            reference directly. For a positive reference, multiply the decay
+            coefficient by lr / ref; the exponent is then
+            -weight_decay * lr**2 / ref. A nonpositive reference leaves
+            ordinary decay in effect.
+        centralize: For rank >= 2 with multi-element slices, True (default)
+            subtracts each slice's mean from its working gradient. The
+            centered values are used for both the range and the gradient
+            step. False or None disables centering.
+        stabilize: For rank >= 2 with multi-element slices, True (default)
+            lifts below-mean divisors toward the mean divisor across this
+            tensor's slices. No divisor is lowered. False or None disables
+            stabilization.
+        bf16_sr: Use stochastic rounding when writing back BF16 parameters.
+            True (default) uses the default RNG; a torch.Generator selects a
+            generator on the parameter's device. False or None disables
+            stochastic rounding.
+        compute_dtype: Working dtype for the gradient and parameter update.
+            None uses the parameter dtype, except that BF16 parameters with
+            stochastic rounding use FP32. Explicit FP64 updates run in FP64
+            and convert to FP32 only for BF16 stochastic write-back. Explicit
+            FP16 or BF16 compute requires bf16_sr=False or None.
     
+    Note: It is recommended that you disable gradient clipping.
+
     Copyright 2026 Matthew Everet Kieren. All Rights Reserved.
     Licensed under the Apache License, Version 2.0.
-    
-    Rose rescales gradients using a per-slice `|max| - min` range
-    computed by reducing all dimensions beyond the leading axis.
-    Unlike Adam and other stateful optimizers, Rose maintains no
-    per-parameter state between steps: no momentum buffers,
-    variance estimates, or even step counters. Memory cost is
-    parameters + gradients + working memory, nothing else.
-    
-    Args:
-        params (iterable):
-            Iterable of model parameters or parameter-group dictionaries.
-        
-        lr (float):
-            --- Learning Rate ---
-            
-            The global step size. Because this optimizer uses range-based
-            normalization rather than Adam's RMS-based normalization, the
-            same `lr` value can correspond to very different effective
-            update sizes. Tune `lr` independently rather than relying on
-            Adam defaults.
-        
-        weight_decay (float or None, optional) [1e-4]:
-            --- Decoupled Weight Decay ---
-            
-            A decoupled multiplicative weight-decay coefficient applied
-            separately from the adaptive gradient step. It gently
-            shrinks weights toward zero at each step and can help reduce
-            overfitting. Set to `0` or `None` to disable it.
-        
-        wd_schedule (bool or float, optional) [False]:
-            --- Schedule-Coupled Weight Decay ---
-            
-            Scales weight decay proportionally with the learning-rate
-            schedule so that decay weakens as the learning rate drops,
-            preventing it from overpowering small updates. The per-step
-            factor becomes `1 - (lr / lr_ref) * weight_decay`.
-            
-            If `False`, standard decoupled weight decay is used.
-            If `True`, `lr_ref` is the first available among
-            `group["max_lr"]`, `group["initial_lr"]`, and the
-            learning-rate passed at construction time.
-            If a float is provided, it is used directly as `lr_ref`.
-        
-        centralize (bool, optional) [True]:
-            --- Gradient Centralization ---
-            
-            Removes shared offsets from gradient slices before the range
-            computation. This can improve generalization and training
-            stability. Biases and other 1D parameters are not
-            centralized.
-        
-        stabilize (bool, optional) [True]:
-            --- Coefficient-of-Variation Trust Gating ---
-            
-            Computes a trust factor from the coefficient of variation of
-            the per-slice range tensor, and then interpolates between the
-            local range and a smoother global mean denominator. This can
-            smooth noisy range estimates. Some models perform better with
-            it enabled, others disabled; try both.
-        
-        bf16_sr (bool or torch.Generator, optional) [True]:
-            --- Stochastic Rounding for BFloat16 ---
-            
-            Improves BF16 training by using stochastic rounding instead
-            of plain truncation when writing parameters back. This has
-            no effect on non-BF16 parameters.
-            
-            BF16 parameters are promoted to `compute_dtype` (or to FP32
-            if `compute_dtype` is `None`) for the update and then
-            cast to FP32 for write-back. The result is stochastically
-            rounded by adding uniform noise to the lower 16 bits of the
-            FP32 representation before truncation to BF16.
-            
-            If `False`, BF16 stochastic rounding is disabled.
-            If `True`, uses the default random-number generator.
-            If a `torch.Generator` is provided instead of a boolean,
-            treats `bf16_sr` as enabled and forwards that generator
-            to `random_`. This is useful when you want reproducible
-            stochastic rounding noise.
-        
-        compute_dtype (torch.dtype, str, or None, optional) [fp64]:
-            --- Internal Compute Precision ---
-            
-            Promotes parameters and gradients to this dtype for the
-            update step, then casts them back on write-back. Setting this
-            to `None` disables promotion and computes in each parameter's
-            native dtype, except that BF16 parameters still use FP32 when
-            `bf16_sr` is enabled.
-            
-            FP64 is recommended because the intermediate range and
-            division arithmetic benefits from the extra precision.
-            
-            In addition to passing a `torch.dtype` or `None`, the
-            following strings are also valid: `float16`, `fp16`,
-            `bfloat16`, `bf16`, `float32`, `fp32`, `float64`, `fp64`,
-            `none`, and `null`.
-    
-    References:
-        - Kingma, D. P. & Ba, J. (2014), Adam: A Method for
-          Stochastic Optimization. arXiv:1412.6980
-        - Loshchilov, I. & Hutter, F. (2017), Decoupled Weight Decay
-          Regularization. arXiv:1711.05101
-        - Hazan, E., Levy, K. Y., & Shalev-Shwartz, S. (2015),
-          Beyond Convexity: Stochastic Quasi-Convex Optimization.
-          arXiv:1507.02030
-        - You, Y., Gitman, I., & Ginsburg, B. (2017), Large Batch
-          Training of Convolutional Networks. arXiv:1708.03888
-        - Yu, A. W., Huang, L., Lin, Q., Salakhutdinov, R., &
-          Carbonell, J. (2017), Block-Normalized Gradient Method: An
-          Empirical Study for Training Deep Neural Network.
-          arXiv:1707.04822
-        - Bernstein, J., Wang, Y. X., Azizzadenesheli, K., &
-          Anandkumar, A. (2018), signSGD: Compressed Optimisation for
-          Non-Convex Problems. arXiv:1802.04434
-        - Yong, H., Huang, J., Hua, X. & Zhang, L. (2020), Gradient
-          Centralization: A New Optimization Technique for Deep Neural
-          Networks. arXiv:2004.01461
-        - Zamirai, P., Zhang, J., Aberger, C. R. & De Sa, C. (2020),
-          Revisiting BFloat16 Training. arXiv:2010.06192
     """
+
+    _DTYPES = {
+        "bfloat16": torch.bfloat16, "bf16": torch.bfloat16,
+        "float16": torch.float16, "fp16": torch.float16,
+        "float32": torch.float32, "fp32": torch.float32,
+        "float64": torch.float64, "fp64": torch.float64,
+        "none": None, "null": None, "false": None
+    }
+
     def __init__(
         self,
         params,
         lr: float,
         *,
-        weight_decay: float | None = 1e-4,
-        wd_schedule: bool | float = False,
-        centralize: bool = True,
-        stabilize: bool = True,
-        bf16_sr: bool | torch.Generator = True,
-        compute_dtype: torch.dtype | str | None = "fp64"
+        weight_decay: float | None = 1e-3,
+        wd_schedule: bool | float | None = None,
+        centralize: bool | None = True,
+        stabilize: bool | None = True,
+        bf16_sr: bool | torch.Generator | None = True,
+        compute_dtype: torch.dtype | str | None = "fp32"
     ):
-        if lr < 0.0:
-            raise ValueError(f"\nInvalid learning rate: {lr}") from None
-        if weight_decay is not None and weight_decay < 0.0:
-            raise ValueError(f"\nInvalid weight_decay: {weight_decay}") from None
-        
-        if isinstance(bf16_sr, torch.Generator):
-            self.bf16_sr_gen = bf16_sr
-            bf16_sr = True
-        else:
-            self.bf16_sr_gen = None
-        
-        if isinstance(compute_dtype, str):
-            dtype_lookup: dict[str, torch.dtype | None] = {
-                "float16": torch.float16, "fp16": torch.float16,
-                "float32": torch.float32, "fp32": torch.float32,
-                "float64": torch.float64, "fp64": torch.float64,
-                "bfloat16": torch.bfloat16, "bf16": torch.bfloat16,
-                "none": None, "null": None
-            }
-            try:
-                compute_dtype = dtype_lookup[compute_dtype.strip().lower()]
-            except KeyError:
-                raise ValueError(
-                    f"\nInvalid compute_dtype string: {compute_dtype!r}.\n"
-                    f"Valid options: {sorted(dtype_lookup)}"
-                ) from None
-        
-        if bf16_sr and compute_dtype not in (torch.float32, torch.float64, None):
-            raise ValueError(
-                f"\nbf16_sr=True has no useful effect when compute_dtype is {compute_dtype}.\n"
-                f"Use torch.float32, torch.float64, or None (same as fp32) instead."
-            ) from None
-        
         defaults = dict(
             lr=lr,
-            centralize=centralize,
-            stabilize=stabilize,
             weight_decay=weight_decay,
             wd_schedule=wd_schedule,
+            centralize=centralize,
+            stabilize=stabilize,
             bf16_sr=bf16_sr,
-            compute_dtype=compute_dtype
+            compute_dtype=self._parse_dtype(compute_dtype)
         )
+
         super().__init__(params, defaults)
-    
+        self._bf16_sr_work = {}  # cache
+
+
+    def add_param_group(self, param_group: dict) -> None:
+        """Add a parameter group and remove it if validation fails."""
+
+        super().add_param_group(param_group)
+        try:
+            self._validate_group(self.param_groups[-1])
+        except Exception:
+            # The base class already appended the group; roll back failed validation.
+            self.param_groups.pop()
+            raise
+
+
+    def __setstate__(self, state: dict) -> None:
+        """Validate saved groups, restore state, and reset the bf16_sr cache."""
+
+        for group in state["param_groups"]:
+            self._validate_group(group)
+        super().__setstate__(state)
+        self._bf16_sr_work = {}
+
+
     @torch.no_grad()
-    def step(self, closure=None) -> torch.Tensor | None:
-        """Perform a single Rose optimization step."""
+    def step(self, closure: object | None = None) -> torch.Tensor | None:
+        """Update parameters and return the closure's result, or None.
+
+        If supplied, the closure runs once with gradients enabled. A parameter
+        with no gradient or no elements is skipped, including weight decay.
+        A present but all-zero gradient does not skip decay and may still
+        trigger dtype conversion or BF16 stochastic rounding.
+        """
+
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
-        
+
         for group in self.param_groups:
-            lr = group["lr"]
-            use_stabilize = group["stabilize"]
-            use_centralize = group["centralize"]
             bf16_sr = group["bf16_sr"]
-            compute_dtype = group["compute_dtype"]
-            
-            # --- Decoupled Weight Decay Factor ---
-            weight_decay = group["weight_decay"]
-            wd_schedule = group["wd_schedule"]
-            group.setdefault("initial_lr", lr)
-            
-            # `wd_schedule` adapted from optimi's "Fully Decoupled Weight Decay":
-            # https://optimi.benjaminwarner.dev/fully_decoupled_weight_decay/
-            if weight_decay and wd_schedule:
-                wd_lr = lr / (
-                    wd_schedule if isinstance(wd_schedule, float)
-                    else group.get("max_lr", group.get("initial_lr"))
-                )
-            else:
-                wd_lr = lr
-            
-            wd_factor = None if not weight_decay else max(0.0, 1.0 - wd_lr * weight_decay)
-            
+            generator = bf16_sr if isinstance(bf16_sr, torch.Generator) else None
+            decay = self._decay_multiplier(group)
+
             for p in group["params"]:
-                if p.grad is None:
+                if (g := p.grad) is None or p.numel() == 0:
                     continue
-                if p.grad.is_sparse:
-                    raise RuntimeError("Rose does not support sparse gradients")
-                
-                # --- Precision Handling ---
-                use_bf16_sr = bf16_sr and p.dtype == torch.bfloat16
-                fp32 = use_bf16_sr and compute_dtype is None
-                grad = p.grad.to(dtype=torch.float32 if fp32 else compute_dtype)
-                param = p.to(dtype=torch.float32 if fp32 else compute_dtype)
-                
-                # --- Decoupled Multiplicative Weight Decay ---
-                if wd_factor is not None:
-                    param.mul_(wd_factor)
-                
-                if grad.ndim == 0:
-                    # --- 0D Scalar ---
-                    # Plain signSGD update for single-value parameters.
-                    param.add_(grad.sign(), alpha=-lr)
-                
-                elif grad.ndim == 1:
-                    # --- Vectors / Degenerate Slices ---
-                    g_min, g_max = grad.aminmax()
-                    denom = g_max.abs_().sub_(g_min)
-                    denom.masked_fill_(denom == 0.0, 1.0)
-                    param.addcdiv_(grad, denom, value=-lr)
-                
-                else:
-                    # --- Active Axes: all axes except the first ---
-                    # Preserve the leading axis so that each
-                    # slice receives its own scale.
-                    active_axes = tuple(range(1, grad.ndim))
-                    
-                    # --- Gradient Centralization ---
-                    if use_centralize:
-                        if grad is not p.grad:
-                            grad.sub_(grad.mean(dim=active_axes, keepdim=True))
-                        else:
-                            grad = grad.sub(grad.mean(dim=active_axes, keepdim=True))
-                    
-                    # --- Per-slice Range: `R = |max(g)| - min(g)` ---
-                    # Reducing all non-leading dimensions at once
-                    # yields one range value per leading-axis slice.
-                    raw_scale = (
-                        grad.amax(dim=active_axes, keepdim=True).abs_()
-                        .sub_(grad.amin(dim=active_axes, keepdim=True))
-                    )
-                    
-                    if use_stabilize:
-                        # --- Coefficient-of-Variation Trust Gating ---
-                        # Measures the self-consistency of per-slice ranges:
-                        # Stable ranges preserve local detail.
-                        # Noisy ranges use global mean for noise resistance.
-                        std, mean = torch.std_mean(raw_scale, correction=0)
-                        
-                        # Trust factor:
-                        # Higher when ranges are self-consistent.
-                        # Lower when ranges are heterogeneous.
-                        trust = mean.div(std.add_(mean).masked_fill_(mean == 0.0, 1.0))
-                        
-                        # Blend each local range with the smoother mean estimate.
-                        denom = mean.lerp(raw_scale, trust)
-                    else:
-                        denom = raw_scale
-                    
-                    # --- Update: θ -= lr · g / D(g) ---
-                    denom.masked_fill_(denom == 0.0, 1.0)  # SGD fallback
-                    param.addcdiv_(grad, denom, value=-lr)
-                
-                if use_bf16_sr:
-                    # --- BF16 stochastic rounding ---
-                    # Inspired by Nerogar's code snippet: https://github.com/pytorch/pytorch/issues/120376#issuecomment-1974828905
-                    
-                    # P(round up) ∝ fractional distance → unbiased expectation
-                    param = param.to(dtype=torch.float32)
-                    p.copy_(
-                        torch.empty_like(p, dtype=torch.int32)
-                        .random_(0, 0x10000, generator=self.bf16_sr_gen)
-                        .add_(param.view(dtype=torch.int32))
-                        .bitwise_and_(-0x10000)
-                        .view(dtype=torch.float32)
-                    )
-                
-                elif param is not p:
-                    p.copy_(param)
-        
+                if g.layout != torch.strided or g.is_nested:
+                    raise RuntimeError("Rose requires dense, strided gradients")
+                self._update_(p, g, group, decay, generator)
+
         return loss
+
+
+    def _parse_dtype(
+        self, dtype: torch.dtype | str | None, name: str = "compute_dtype"
+    ) -> torch.dtype | None:
+        """Return a supported compute dtype or None, resolving string aliases."""
+
+        if isinstance(dtype, str):
+            try:
+                dtype = self._DTYPES[dtype.strip().lower()]
+            except KeyError:
+                raise ValueError(f"Invalid {name}: {dtype!r}") from None
+
+        if dtype is None:
+            return None
+        if not isinstance(dtype, torch.dtype):
+            raise TypeError(f"`{name}` must be a torch.dtype, str, or None")
+        if dtype not in self._DTYPES.values():
+            raise ValueError(f"{name} must be fp16, bf16, fp32, fp64, or None")
+
+        return dtype
+
+
+    def _validate_group(self, group: dict) -> None:
+        """Validate group settings and normalize the compute dtype."""
+
+        lr = group["lr"]
+        weight_decay = group["weight_decay"]
+        wd_schedule = group["wd_schedule"]
+
+        if lr < 0:
+            raise ValueError(f"Invalid learning rate: {lr}")
+        if weight_decay is not None and weight_decay < 0.0:
+            raise ValueError(f"Invalid weight_decay: {weight_decay}")
+        if wd_schedule not in (False, None) and (weight_decay is None or weight_decay <= 0):
+            raise ValueError("`wd_schedule` requires a positive `weight_decay`")
+        if not isinstance(wd_schedule, bool | None | float):
+            raise TypeError("wd_schedule must be a bool, None, or float")
+
+        for key in ("centralize", "stabilize"):
+            if not isinstance(group[key], bool | None):
+                raise TypeError(f"{key} must be a bool or None")
+
+        bf16_sr = group["bf16_sr"]
+        if not isinstance(bf16_sr, bool | None | torch.Generator):
+            raise TypeError("bf16_sr must be a bool, None, or torch.Generator")
+        rng_device = bf16_sr.device if isinstance(bf16_sr, torch.Generator) else None
+
+        dtype = group["compute_dtype"] = self._parse_dtype(group["compute_dtype"])
+        if bf16_sr not in (False, None) and dtype in (torch.bfloat16, torch.float16):
+            raise ValueError("bf16_sr is incompatible with compute_dtype='bf16' or 'fp16'")
+
+        for p in group["params"]:
+            if p.is_meta or p.layout != torch.strided or p.is_nested:
+                raise RuntimeError("Rose requires non-meta, dense, strided parameters")
+            if not p.is_floating_point():
+                raise ValueError("Rose requires real floating-point parameters")
+            if not dtype and p.dtype not in self._DTYPES.values():
+                raise ValueError(f"Rose requires an explicit compute_dtype for {p.dtype}")
+            if rng_device and p.dtype == torch.bfloat16 and p.device != rng_device:
+                raise ValueError(f"bf16_sr generator is on {rng_device}, expected {p.device}")
+
+
+    def _update_(
+        self,
+        p: torch.Tensor,
+        g: torch.Tensor,
+        group: dict,
+        decay: float | None,
+        generator: torch.Generator | None
+    ) -> None:
+        """Update one nonempty parameter without modifying its gradient.
+
+        Apply decay first, using the multiplier computed from the group's base
+        learning rate. Only the gradient contribution uses the slice-compensated
+        step size. Multi-element slices use range division, singleton slices
+        use the gradient sign.
+        """
+
+        bf16_sr = p.dtype == torch.bfloat16 and group["bf16_sr"] not in (False, None)
+        dtype = group["compute_dtype"]
+        if dtype is None and bf16_sr:
+            dtype = torch.float32  # Native mode promotes to FP32 for bf16_sr.
+
+        # Centering and sign extraction can overwrite grad, so copy even when
+        # no cast is needed. The working parameter, in contrast, can be p itself.
+        grad = g.to(dtype, memory_format=torch.contiguous_format, copy=True)
+        param = p.to(dtype)
+
+        slice_dims = tuple(range(1, grad.ndim))
+        n_slices = grad.shape[0] if slice_dims else 1
+        step_lr = float(group["lr"])
+
+        # Width means the last dimension, not the number of elements per slice.
+        if slice_dims and n_slices > grad.shape[-1]:
+            step_lr *= (n_slices / grad.shape[-1]) ** 0.5
+
+        if decay is not None:
+            param.mul_(decay)
+
+        if grad.numel() > n_slices:
+            # _denom_ may center grad in place. Use that same grad as the numerator.
+            denom = self._denom_(grad, slice_dims, group)
+            param.addcdiv_(grad, denom, value=-step_lr)
+        else:
+            # One value per slice: skip centering and division, but keep step_lr.
+            param.sub_(grad.sign_(), alpha=step_lr)  # signSGD
+
+        if bf16_sr:
+            self._bf16_sr_(param, p, generator)
+        elif param is not p:
+            p.copy_(param)  # only if param is not an alias of p
+
+
+    def _denom_(
+        self,
+        grad: torch.Tensor,
+        slice_dims: tuple[int, ...],
+        group: dict
+    ) -> torch.Tensor:
+        """Return broadcastable divisors, optionally centering grad in place.
+
+        grad is the private working copy and remains the numerator used by the
+        caller. A vector gets one scalar divisor. For rank two or higher, the
+        result has shape (grad.shape[0], 1, ..., 1), one divisor per slice.
+
+        The caller handles singleton slices separately; every slice reaching
+        this method has more than one element.
+        """
+
+        if slice_dims:
+            shape = (grad.shape[0],) + (1,) * len(slice_dims)
+            buff = grad.new_empty(shape)
+
+            if group["centralize"]:
+                torch.mean(grad, dim=slice_dims, keepdim=True, out=buff)
+                grad.sub_(buff)
+
+            # Flatten only the non-leading axes. aminmax writes the slice minima
+            # into the reusable buffer and the maxima into the future divisors.
+            denom = torch.empty_like(buff)
+            torch.aminmax(grad.flatten(1), dim=1, out=(buff.view(-1), denom.view(-1)))
+        else:
+            # A vector is one whole slice and is neither centered nor stabilized.
+            buff, denom = torch.aminmax(grad)
+
+        # Include zero in the interval: D = max(0, slice_max) - min(0, slice_min).
+        denom.clamp_min_(0.0).sub_(buff.clamp_max_(0.0))
+
+        if slice_dims and group["stabilize"]:
+            self._stabilize_(denom, buff)
+
+        # Stabilization must see the actual ranges, including zeros. Only now
+        # replace remaining zeros with one, leave small nonzero divisors alone.
+        denom.add_(torch.logical_not(denom, out=buff))
+        return denom
+
+
+    def _stabilize_(self, denom: torch.Tensor, buff: torch.Tensor) -> None:
+        """Lift below-mean slice divisors in place; leave larger ones unchanged.
+
+        Let mu and sigma be the mean and population standard deviation of this
+        tensor's slice divisors. In exact arithmetic, each divisor D becomes
+
+            D + tau * max(mu - D, 0)
+
+        where tau = mu / (mu + sigma), or zero when mu is zero. Greater
+        relative spread gives the cross-slice mean less influence.
+        """
+
+        std, mean = torch.std_mean(denom, correction=0)  # population statistics
+
+        # If all divisors are zero, avoid 0/0 without changing the numerator:
+        # tau should be zero. Reuse the std scalar once sigma is no longer needed.
+        std.add_(mean.add(mean.logical_not()))
+        tau = torch.div(mean, std, out=std)
+
+        # A plain blend would also pull above-mean divisors down, amplifying
+        # those slices' updates. Keep the original wherever the blend is smaller.
+        torch.lerp(denom, mean, tau, out=buff)
+        torch.maximum(denom, buff, out=denom)
+
+
+    def _decay_multiplier(self, group: dict) -> float | None:
+        """Return the pre-update decay multiplier, or None if decay is disabled.
+
+        With base learning rate eta and decay strength wd, the multiplier is
+        exp(-eta * wd). A positive schedule reference r scales wd by eta / r,
+        giving exp(-wd * eta**2 / r). Neither case uses the slice-compensated
+        learning rate.
+
+        With decay enabled and wd_schedule=True, the first call records a
+        missing initial_lr, even if max_lr exists or no parameter has a gradient.
+        """
+
+        if not (wd := group["weight_decay"]):
+            return None
+        wd = float(wd)
+        lr = float(group["lr"])
+
+        if schedule := group["wd_schedule"]:
+            if schedule is True:
+                # Record initial_lr independently of which reference we use.
+                initial_lr = float(group.setdefault("initial_lr", lr))
+                ref_lr = float(group.get("max_lr", initial_lr))
+            else:
+                ref_lr = float(schedule)  # Explicit float reference.
+
+            # A nonpositive reference leaves ordinary exponential decay in effect.
+            if ref_lr > 0:
+                wd *= lr / ref_lr
+
+        # Only None disables decay.
+        return torch.e ** (-(lr * wd))  # exponential weight decay
+
+
+    def _bf16_sr_(self, param, p, generator):
+        """Stochastically round a working tensor to BF16 and write it into p.
+
+        Treat param as disposable: if it is already contiguous FP32, the
+        integer additions below can overwrite its storage.
+
+        One random phase is shared by all elements of this tensor. For an
+        FP32 value between finite BF16 neighbors, each element has the correct
+        rounding probability, but decisions across elements are not independent.
+        """
+
+        param = param.to(torch.float32).resolve_neg().contiguous()
+        bits = param.view(-1).view(torch.int32)
+        n, m = bits.numel(), 1 << 16
+        rows, tail = divmod(n, m)
+
+        # Full block j reads table[j : j + m], so the last full block needs
+        # m + rows - 1 entries. The shorter tail fits in that same table.
+        # With no full blocks, only the tail entries are needed.
+        length = m + rows - 1 if rows else tail
+
+        # Cache the deterministic offsets and scratch space, not the random phase
+        # value. Scratch reuse assumes updates on this device are stream-ordered.
+        work = self._bf16_sr_work.get(param.device)
+        if work is None or work[0].numel() < length:
+            # 25033 = (~2**16 / phi**2): golden-ratio stride to spread short runs.
+            # It's odd, so it visits all 2**16 offsets exactly once per period.
+            base = torch.arange(length, device=param.device, dtype=torch.int32)
+            base.mul_(25033).bitwise_and_(m - 1)
+            work = base, torch.empty_like(base), bits.new_empty(())
+            self._bf16_sr_work[param.device] = work
+
+        # One fresh phase per tensor makes each element's offset uniform, but
+        # not independent of the offsets used elsewhere in the tensor.
+        base, buff, phase = work
+        phase.random_(m, generator=generator)
+        table = buff[:length]
+        torch.add(base[:length], phase, out=table)
+        table.bitwise_and_(m - 1)
+
+        # Successive full blocks read windows starting one entry apart. The
+        # windows overlap but are never written to; only bits is modified.
+        # The tail reads the prefix of the next window.
+        head = rows * m
+        if rows:
+            bits[:head].view(rows, m).add_(table.as_strided((rows, m), (1, 1)))
+        if tail:
+            bits[head:].add_(table[rows:rows + tail])
+
+        # Adding the offset carries into the retained high word with probability
+        # low_word / 2**16. On little-endian systems, [1::2] selects those high
+        # words directly as BF16 values, with no further numerical rounding.
+        p.copy_(bits.view(torch.bfloat16)[1::2].view_as(p))

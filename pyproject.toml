@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rose-opt"
-version = "2.0.0"
+version = "2.0.1"
 description = "Rose: Range-Of-Slice Equilibration optimizer"
 readme = "README.md"
 authors = [{name="Matthew E. Kieren", email="mkieren@gmail.com"}]
@@ -26,7 +26,7 @@ classifiers = [
 	"Intended Audience :: Education",
     "Operating System :: OS Independent"
 ]
-keywords = ["pytorch", "optimizer", "deep-learning", "machine-learning", "gradient-descent", "adamw", "sgd", "fine-tuning", "pretraining", "ai", "artificial-intelligence", "lora", "diffusion", "llm", "transformers", "bf16", "stochastic rounding"]
+keywords = ["pytorch", "optimizer", "deep-learning", "machine-learning", "gradient-descent", "adamw", "sgd", "muon", "fine-tuning", "pretraining", "ai", "artificial-intelligence", "lora", "diffusion", "llm", "transformers", "bf16", "stochastic rounding"]
 
 [project.optional-dependencies]
 torch = ["torch>=2.0.0"]

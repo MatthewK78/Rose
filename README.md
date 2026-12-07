@@ -2,15 +2,14 @@
 
 ![Rose](rose.png)
 
-_**R**ange-**O**f-**S**lice **E**quilibration_
-v2.0.0
-<br>PyTorch Optimizer
+_**R**ange-**O**f-**S**lice **E**quilibration_ v2.0.1
 
+PyTorch Optimizer<br>
 Stateless optimization through range-normalized gradient updates.
 
 *In loving memory of my mother, **Rose Kieren**.*
 
-[![PyPI](https://img.shields.io/pypi/v/rose-opt?style=for-the-badge&logo=pypi&logoColor=white&ver=2.0.0)](https://pypi.org/project/rose-opt/) [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/) [![License](https://img.shields.io/badge/license-Apache%202.0-228b22?style=for-the-badge)](LICENSE)<br>
+[![PyPI](https://img.shields.io/pypi/v/rose-opt?style=for-the-badge&logo=pypi&logoColor=white&ver=2.0.1)](https://pypi.org/project/rose-opt/) [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/) [![License](https://img.shields.io/badge/license-Apache%202.0-228b22?style=for-the-badge)](LICENSE)<br>
 [![Github Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-30363D?&logo=GitHub-Sponsors&logoColor=EA4AAA)](https://github.com/sponsors/MatthewK78) [![PayPal](https://img.shields.io/badge/PayPal-003087?logo=paypal&logoColor=fff)](https://www.paypal.com/donate/?hosted_button_id=VHLPWXMWHJ4C8)
 
 </div>
@@ -43,7 +42,8 @@ Stateless optimization through range-normalized gradient updates.
 
 ## 📰 News
 
-> 2026-12-03 [v2.0.0] — Major rework: *zero-inclusive per-slice ranges, upward-only range stabilization, sign fallback for single-element slices, automatic step-size compensation for slice-heavy tensors, exponential weight decay, and a table-based `bf16_sr` that makes a single random draw per tensor.*<br>
+> 2026-12-06 [v2.0.1] — Step-size compensation for multi-element vectors<br>
+> 2026-12-03 [v2.0.0] — Major rework: *zero-inclusive per-slice ranges, upward-only range stabilization, sign fallback for single-element slices, automatic step-size compensation for slice-heavy tensors, exponential weight decay, and a table-based `bf16_sr` that makes a single random draw per tensor*<br>
 > 2026-04-26 [v1.0.2] — PyPI support, change to `from rose_opt import Rose`<br>
 > 2026-04-19 [v1.0.1] — Misc refinements to algorithm and docs<br>
 > 2026-04-17 [v1.0.0] — Initial public release<br>
@@ -55,15 +55,6 @@ Most adaptive optimizers (e.g., Adam, RMSprop, and their many variants) accumula
 **Rose** asks a simple question: *How much can you accomplish with just the gradient you have right now?*
 
 The answer is Rose's central mechanism: **instantaneous per-slice range equilibration**. Instead of maintaining historical moment buffers, Rose measures the dynamic range of each multi-element slice of the current gradient and uses it to scale that slice. The range spans the working slice together with zero, so every normalized element lands in $[-1, 1]$. That bounds the gradient contribution by the effective step size with no history or running variance estimates.
-
-A small set of refinements sits around that core:
-
-- **Gradient centralization** subtracts each slice's mean before normalization (rank ≥ 2, multi-element slices only).
-- **Upward-only range stabilization** lifts small divisors towards the cross-slice mean.
-- **Sign fallback** gives single-element slices (scalars, single-element vectors, and degenerate higher-rank slices) a classical signSGD step.
-- **Slice-count compensation** scales the step size up when a tensor has more slices than last-dimension width.
-- **Decoupled exponential weight decay**, optionally coupled to the learning-rate schedule.
-- **BF16 stochastic rounding** with exact carry probabilities, driven by a single random draw per tensor.
 
 Memory cost is parameters + gradients + working memory, without a second or third set of model-sized buffers.
 
@@ -94,7 +85,7 @@ optimizer = Rose(params, lr=1e-4)
 | **Bounded updates** | Each normalized element is constrained to the interval $[-1, 1]$, so the gradient contribution is bounded by the effective step size in exact arithmetic. Decay and write-back rounding are separate. |
 | **Upward-only stabilization** | Noisy slice divisors can be lifted toward the cross-slice mean, but large divisors are never lowered; stabilization can only damp an update, never amplify one. |
 | **Sign fallback** | Single-element slices (scalars, single-element vectors, and shapes whose non-leading dimensions are all size 1) take a plain signSGD step: constant magnitude for a nonzero gradient, zero for a zero gradient. |
-| **Slice-count compensation** | When the number of slices exceeds the last-dimension width, the step size is automatically scaled up by the square root of the ratio. |
+| **Slice-count compensation** | When the number of slices exceeds the last-dimension width, the step size is automatically scaled up by the square root of the ratio. For a rank-1 vector with more than one element, the factor is the square root of its length. |
 | **Gradient centralization** | Removes the per-slice mean before normalization for gradients of rank ≥ 2 with multi-element slices, so the gradient step can change the weights within a slice without shifting their mean in exact arithmetic. |
 | **Exponential weight decay** | Decoupled decay $\theta \leftarrow \theta\, e^{-\eta \lambda}$ applied before each gradient update, with an optional schedule coupling that fades decay as the learning rate drops. |
 | **BF16 stochastic rounding** | FP32→BF16 write-back with exact per-element carry probabilities; one random draw per updated BF16 tensor and a cached golden-ratio offset table, instead of a draw for every weight. |
@@ -106,7 +97,7 @@ Consider a linear layer with weight matrix $W \in \mathbb{R}^{m \times n}$. Its 
 
 ### The per-slice divisor
 
-For a gradient $g$ of rank two or higher, each `g[i, …]` is one **slice**. For a multi-element slice, let $g_c$ be the working gradient after optional centralization, $M_i = \max\, g_c[i, \dots]$, and $m_i = \min\, g_c[i, \dots]$. Rose starts with a zero-inclusive range:
+For a gradient $g$ of rank two or higher, each `g[i, ...]` is one **slice**. For a multi-element slice, let $g_c$ be the working gradient after optional centralization, $M_i = \max\, g_c[i, \dots]$, and $m_i = \min\, g_c[i, \dots]$. Rose starts with a zero-inclusive range:
 
 $$
 D_i = \max(0, M_i) - \min(0, m_i)
@@ -129,7 +120,7 @@ where $\widehat D_i$ is the divisor after stabilization (if enabled) and the zer
 Per parameter, in order:
 
 1. A contiguous working copy of the gradient is made in the dtype selected by `compute_dtype`.
-2. **Slice-count compensation**: if the gradient has rank ≥ 2 and the number of leading slices $m$ exceeds the last-dimension width $w$, the step size becomes $\eta_{\text{eff}} = \eta \sqrt{m / w}$. Here $w$ is just the *last* dimension, not the total number of elements in a slice.
+2. **Slice-count compensation**: if the gradient has rank ≥ 2 and the number of leading slices $m$ exceeds the last-dimension width $w$, the step size becomes $\eta_{\text{eff}} = \eta \sqrt{m / w}$. Here $w$ is just the *last* dimension, not the total number of elements in a slice. A rank-1 vector of length $N > 1$ is treated as `(N, 1)` for this scaling only, so its step size becomes $\eta_{\text{eff}} = \eta \sqrt{N}$. In all other cases, including scalars and single-element vectors, the step size stays at $\eta$.
 3. **Decay** (optional): use the group learning rate $\eta$, not $\eta_{\text{eff}}$, to decay the parameter *before* the gradient step (see [`weight_decay`](#weight_decay-exponential-weight-decay) and [`wd_schedule`](#wd_schedule-schedule-coupled-weight-decay)).
 4. **Centralization** (optional, rank ≥ 2): the slice mean is subtracted from the working copy, along all axes other than the leading one.
 5. **Range**: $D_i$ is computed as above for each slice.
@@ -159,6 +150,8 @@ for group in param_groups:
         eta = lr
         if rank(g) >= 2 and g.shape[0] > g.shape[-1]:
             eta *= sqrt(g.shape[0] / g.shape[-1])
+        elif rank(g) == 1 and g.numel() > 1:
+            eta *= sqrt(g.numel())
         if weight_decay:
             q *= decay
         if each slice has one element:
@@ -224,7 +217,7 @@ If clipping was added only for training stability, disable it and control update
 
 The group's base step size. Because this optimizer uses range-based normalization rather than RMS-based normalization, the same `lr` value can correspond to very different absolute update sizes than it would in Adam or other optimizers. Tune `lr` independently rather than relying on the usual Adam defaults.
 
-Rose also adapts the *effective* step size on the fly: for a tensor with more leading slices than last-dimension width, the effective step size is scaled up by $\sqrt{m/w}$ (see the [Method](#-method) section). For example, `(4,)` uses one range at the base learning rate, but `(4, 1)` takes four sign steps at twice that rate. This is built in and needs no configuration.
+Rose also adapts the *effective* step size on the fly: for a tensor with more leading slices than last-dimension width, the effective step size is scaled up by $\sqrt{m/w}$, and for a rank-1 vector of length $N > 1$ it is scaled up by $\sqrt{N}$ (see the [Method](#-method) section). For example, `(4,)` still uses one range while `(4, 1)` takes four sign steps, but both use twice the base learning rate for the gradient step. This is built in and needs no configuration.
 
 ```python
 Rose(params, lr=1e-4)
@@ -259,7 +252,7 @@ Rose(params, lr=1e-4, weight_decay=0)     # disabled
 | | |
 |:--- |:--- |
 | **Default** | `None` (coupling off) |
-| **Requires** | a positive `weight_decay`, the constructor rejects a truthy `wd_schedule` when decay is disabled |
+| **Requires** | a positive `weight_decay` when `wd_schedule` is `True` or a nonzero float |
 
 Couples the decay to the learning-rate schedule so that decay backs off more quickly as the schedule lowers $\eta_t$. With a positive reference, the decay coefficient is scaled by the ratio of the current learning rate to a reference $\eta_{\text{ref}}$, and the per-step factor becomes
 
@@ -273,7 +266,7 @@ so that late-training decay fades quadratically with the schedule.
 |:--- |:--- |
 | `None` / `False` | Plain exponential decay, $e^{-\eta_t \lambda}$. |
 | `True` | $\eta_{\text{ref}}$ is the group's `max_lr` if present, otherwise the group's `initial_lr`. Rose fills in a missing `initial_lr` from the current group learning rate on first use, even if `max_lr` is present. You may also set either key yourself before training. |
-| `float` | A positive float is used directly as $\eta_{\text{ref}}$. A zero or negative float leaves plain exponential decay in effect. |
+| `float` | A positive float is used directly as $\eta_{\text{ref}}$. |
 
 Starting warmup at zero? Give Rose a positive reference up front. With `wd_schedule=True`, the first `step()` can record `initial_lr=0` even if no parameter has a gradient yet; a nonpositive reference leaves coupling off.
 
@@ -357,7 +350,7 @@ Rose(params, lr=1e-4, bf16_sr=generator)
 ```
 
 <details>
-<summary>ℹ️ <b>How the rounding table works:</b></summary>
+<summary>ℹ️ <b>How the rounding table works</b></summary>
 
 Naive stochastic rounding would draw one uniform random number per element, per step. Rose makes **one draw per tensor** instead:
 
@@ -411,10 +404,10 @@ Rose(params, lr=1e-4, compute_dtype=None)            # native dtype
 
 | Condition | Result |
 |:--- |:--- |
-| `lr < 0` | `ValueError: Invalid learning rate: …` |
-| `weight_decay < 0` | `ValueError: Invalid weight_decay: …` |
+| `lr < 0` | `ValueError: Invalid learning rate: ...` |
+| `weight_decay < 0` | `ValueError: Invalid weight_decay: ...` |
 | truthy `wd_schedule` with decay disabled | `ValueError`: `wd_schedule` requires a positive `weight_decay` |
-| `bf16_sr` enabled with `compute_dtype="bf16"` | `ValueError`: incompatible combination |
+| `bf16_sr` enabled with an explicit `compute_dtype` of `"bf16"` or `"fp16"` | `ValueError: incompatible combination` |
 | non-float parameter (e.g., an integer or complex tensor) | `ValueError: Rose requires real floating-point parameters` |
 | meta, non-strided, or nested parameter | `RuntimeError: Rose requires non-meta, dense, strided parameters` |
 | native mode (`compute_dtype=None`) with a real floating-point dtype outside fp16/bf16/fp32/fp64 | `ValueError: Rose requires an explicit compute_dtype for ...` |
@@ -423,9 +416,9 @@ Rose(params, lr=1e-4, compute_dtype=None)            # native dtype
 
 These checks don't catch everything. Use finite, nonnegative values for `lr` and `weight_decay`. Finiteness and scheduler-supplied reference values aren't checked, and editing a group later doesn't re-run validation.
 
-**At step time**, parameters without a gradient and parameters with zero elements are skipped. Gradient tensors are never modified; Rose reads `p.grad` and updates `p` in place, all range and centralization arithmetic happening on a working copy. The zero guard handles zero divisors, not NaNs or floating-point overflow.
+**At step time**, Rose updates parameters in place, skipping those without a gradient or with zero elements. The zero guard handles zero divisors, not NaNs or floating-point overflow.
 
-**Memory and state.** Rose keeps no per-parameter history: no momentum, no second moments. A step still needs a gradient copy, a working parameter copy when the dtypes differ, and space for reductions or write-back. The per-device `bf16_sr` cache holds two int32 tables and a phase scalar; it grows as needed and is reset on restore.
+**Memory and state.** Rose keeps no per-parameter history: no momentum, no second moments. A step still needs a gradient copy, a working parameter copy when the dtypes differ, and space for reductions or write-back. The per-device `bf16_sr` cache holds an int32 offset table, an equally sized int32 scratch buffer, and a phase scalar. The offsets repeat every $2^{16}$ entries, but the buffers grow together when a tensor needs more entries than are cached. Smaller tensors reuse the buffers, and the cache is reset on restore.
 
 </details>
 
@@ -486,7 +479,7 @@ Your acknowledgment and support are sincerely appreciated! 😊
 
 <sup>11</sup> Warner, B. (2024), *Fully Decoupled Weight Decay*: [optimi.benjaminwarner.dev/fully_decoupled_weight_decay](https://optimi.benjaminwarner.dev/fully_decoupled_weight_decay)
 
-<sup>12</sup> Jordan, K., Jin, Y., Boza, V., Jiacheng, Y., Cesista, F., Newhouse, L., & Bernstein, J. (2024), *Muon: An optimizer for hidden layers in neural networks.* Keller Jordan blog: [kellerjordan.github.io/posts/muon](https://kellerjordan.github.io/posts/muon/)
+<sup>12</sup> Jordan, K., Jin, Y., Boza, V., You, J., Cesista, F., Newhouse, L., & Bernstein, J. (2024), *Muon: An optimizer for hidden layers in neural networks.* Keller Jordan blog: [kellerjordan.github.io/posts/muon](https://kellerjordan.github.io/posts/muon/)
 
 ## ⚖️ License
 

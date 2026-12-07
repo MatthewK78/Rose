@@ -16,13 +16,13 @@ import torch
 # limitations under the License.
 
 class Rose(torch.optim.Optimizer):
-    """Range-Of-Slice Equilibration optimizer, v2.0.0
+    """Range-Of-Slice Equilibration optimizer, v2.0.1
 
     In loving memory of my mother, Rose Kieren.
 
     Rose scales the current gradient without storing per-parameter gradient
-    history. A vector is one slice; for rank two or higher, each grad[i, ...]
-    is one slice. A multi-element slice is normalized using the range of its
+    history. For normalization, a vector is one slice; for rank two or higher,
+    each grad[i, ...] is one slice. A multi-element slice uses the range of its
     working gradient together with zero: max(0, slice_max) - min(0, slice_min).
     Stabilization may increase this divisor. A scalar or single-element slice
     uses sign(g) instead, at the same effective step size.
@@ -30,14 +30,17 @@ class Rose(torch.optim.Optimizer):
     Args:
         params: Iterable of parameters or optimizer parameter-group dicts.
             Parameters must be dense, strided, real floating-point tensors.
-        lr: Base learning rate. For rank >= 2, if the number of leading slices
-            m exceeds the last-dimension width w, the gradient step uses
-            lr * sqrt(m / w). Decay still uses the base learning rate.
+        lr: Base learning rate. For step-size scaling only, treat (N,) as
+            (N, 1). If the leading size m exceeds the last-axis width w,
+            the gradient step uses lr * sqrt(m / w); otherwise it uses lr.
+            A vector of length N > 1 thus uses lr * sqrt(N) with one shared
+            divisor. Scalars and weight decay always use the base learning rate.
         weight_decay: Decoupled decay strength, applied before the gradient
-            update. Zero or None disables decay.
-        wd_schedule: If None (default) or False, leave the decay coefficient
-            unchanged. If True, use the group's max_lr if present, otherwise
-            initial_lr, as the reference. A positive float supplies the
+            update. Set to zero, False, or None to skip decay.
+        wd_schedule: None (default), False, 0.0, and -0.0 leave decay
+            uncoupled. The integer 0 is not accepted. True and nonzero floats
+            require positive weight_decay. If True, use the group's max_lr if
+            present, otherwise initial_lr. A nonzero float supplies the
             reference directly. For a positive reference, multiply the decay
             coefficient by lr / ref; the exponent is then
             -weight_decay * lr**2 / ref. A nonpositive reference leaves
@@ -50,17 +53,20 @@ class Rose(torch.optim.Optimizer):
             lifts below-mean divisors toward the mean divisor across this
             tensor's slices. No divisor is lowered. False or None disables
             stabilization.
-        bf16_sr: Use stochastic rounding when writing back BF16 parameters.
-            True (default) uses the default RNG; a torch.Generator selects a
-            generator on the parameter's device. False or None disables
-            stochastic rounding.
+        bf16_sr: Use stochastic rounding only when writing back BF16
+            parameters. True (default) uses the default RNG; a torch.Generator
+            must be on the same device as each BF16 parameter in the group.
+            False or None disables stochastic rounding.
         compute_dtype: Working dtype for the gradient and parameter update.
             None uses the parameter dtype, except that BF16 parameters with
-            stochastic rounding use FP32. Explicit FP64 updates run in FP64
-            and convert to FP32 only for BF16 stochastic write-back. Explicit
-            FP16 or BF16 compute requires bf16_sr=False or None.
-    
-    Note: It is recommended that you disable gradient clipping.
+            stochastic rounding use FP32. Native FP16 updates stay in FP16
+            without stochastic rounding, even when bf16_sr=True. With FP64
+            compute, BF16 stochastic write-back converts the result to FP32
+            before rounding. Explicit FP16 or BF16 compute requires
+            bf16_sr=False or None, regardless of the parameter dtype.
+
+    Note: It is recommended that you disable gradient clipping. Rose bounds
+    the gradient contribution to each element by the effective step size.
 
     Copyright 2026 Matthew Everet Kieren. All Rights Reserved.
     Licensed under the Apache License, Version 2.0.
@@ -231,7 +237,7 @@ class Rose(torch.optim.Optimizer):
         bf16_sr = p.dtype == torch.bfloat16 and group["bf16_sr"] not in (False, None)
         dtype = group["compute_dtype"]
         if dtype is None and bf16_sr:
-            dtype = torch.float32  # Native mode promotes to FP32 for bf16_sr.
+            dtype = torch.float32  # In native mode, promote only BF16 with SR.
 
         # Centering and sign extraction can overwrite grad, so copy even when
         # no cast is needed. The working parameter, in contrast, can be p itself.
@@ -242,9 +248,11 @@ class Rose(torch.optim.Optimizer):
         n_slices = grad.shape[0] if slice_dims else 1
         step_lr = float(group["lr"])
 
-        # Width means the last dimension, not the number of elements per slice.
-        if slice_dims and n_slices > grad.shape[-1]:
-            step_lr *= (n_slices / grad.shape[-1]) ** 0.5
+        # Width is last-axis size, not slice's element count. Treat (N,) as (N, 1).
+        if slice_dims and n_slices > (width := grad.shape[-1]):
+            step_lr *= (n_slices / width) ** 0.5
+        elif grad.ndim == 1 and grad.numel() > 1:
+            step_lr *= grad.numel() ** 0.5
 
         if decay is not None:
             param.mul_(decay)
